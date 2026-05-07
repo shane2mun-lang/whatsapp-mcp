@@ -2,13 +2,51 @@ import sqlite3
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
+import os
 import os.path
 import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+_DEFAULT_STORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store')
+
+def _parse_bridges() -> list:
+    """Parse WHATSAPP_BRIDGES env var (format: name|port|store_dir;name2|port2|store_dir2).
+    Falls back to a single default bridge on port 8080."""
+    raw = os.environ.get("WHATSAPP_BRIDGES", "").strip()
+    if raw:
+        bridges = []
+        for entry in raw.split(";"):
+            parts = entry.strip().split("|", 2)
+            if len(parts) == 3:
+                name, port_str, store_path = parts
+                try:
+                    bridges.append({"name": name.strip(), "port": int(port_str.strip()), "store_dir": store_path.strip()})
+                except ValueError:
+                    pass
+        if bridges:
+            return bridges
+    return [{"name": "default", "port": 8080, "store_dir": _DEFAULT_STORE}]
+
+BRIDGES = _parse_bridges()
+
+def list_bridges() -> list:
+    """Return the list of configured bridge names."""
+    return [b["name"] for b in BRIDGES]
+
+def _get_bridge(account: Optional[str] = None) -> dict:
+    if account:
+        for b in BRIDGES:
+            if b["name"] == account:
+                return b
+        raise ValueError(f"Unknown account '{account}'. Available: {list_bridges()}")
+    return BRIDGES[0]
+
+def _db_path(account: Optional[str] = None) -> str:
+    return os.path.join(_get_bridge(account)["store_dir"], "messages.db")
+
+def _api_url(account: Optional[str] = None) -> str:
+    return f"http://localhost:{_get_bridge(account)['port']}/api"
 
 @dataclass
 class Message:
@@ -47,9 +85,9 @@ class MessageContext:
     before: List[Message]
     after: List[Message]
 
-def get_sender_name(sender_jid: str) -> str:
+def get_sender_name(sender_jid: str, account: Optional[str] = None) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         # First try matching by exact JID
@@ -91,7 +129,7 @@ def get_sender_name(sender_jid: str) -> str:
         if 'conn' in locals():
             conn.close()
 
-def format_message(message: Message, show_chat_info: bool = True) -> None:
+def format_message(message: Message, show_chat_info: bool = True, account: Optional[str] = None) -> None:
     """Print a single message with consistent formatting."""
     output = ""
     
@@ -105,20 +143,20 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     
     try:
-        sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
+        sender_name = get_sender_name(message.sender, account) if not message.is_from_me else "Me"
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
     return output
 
-def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
+def format_messages_list(messages: List[Message], show_chat_info: bool = True, account: Optional[str] = None) -> None:
     output = ""
     if not messages:
         output += "No messages to display."
         return output
-    
+
     for message in messages:
-        output += format_message(message, show_chat_info)
+        output += format_message(message, show_chat_info, account)
     return output
 
 def list_messages(
@@ -131,11 +169,12 @@ def list_messages(
     page: int = 0,
     include_context: bool = True,
     context_before: int = 1,
-    context_after: int = 1
+    context_after: int = 1,
+    account: Optional[str] = None
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         # Build base query
@@ -205,15 +244,15 @@ def list_messages(
             # Add context for each message
             messages_with_context = []
             for msg in result:
-                context = get_message_context(msg.id, context_before, context_after)
+                context = get_message_context(msg.id, context_before, context_after, account=account)
                 messages_with_context.extend(context.before)
                 messages_with_context.append(context.message)
                 messages_with_context.extend(context.after)
-            
-            return format_messages_list(messages_with_context, show_chat_info=True)
-            
+
+            return format_messages_list(messages_with_context, show_chat_info=True, account=account)
+
         # Format and display messages without context
-        return format_messages_list(result, show_chat_info=True)    
+        return format_messages_list(result, show_chat_info=True, account=account)
         
     except sqlite3.Error as e:
         print(f"Database error: {e}")
@@ -226,11 +265,12 @@ def list_messages(
 def get_message_context(
     message_id: str,
     before: int = 5,
-    after: int = 5
+    after: int = 5,
+    account: Optional[str] = None
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         # Get the target message first
@@ -321,11 +361,12 @@ def list_chats(
     limit: int = 20,
     page: int = 0,
     include_last_message: bool = True,
-    sort_by: str = "last_active"
+    sort_by: str = "last_active",
+    account: Optional[str] = None
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         # Build base query
@@ -390,10 +431,10 @@ def list_chats(
             conn.close()
 
 
-def search_contacts(query: str) -> List[Contact]:
+def search_contacts(query: str, account: Optional[str] = None) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -432,16 +473,17 @@ def search_contacts(query: str) -> List[Contact]:
             conn.close()
 
 
-def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
+def get_contact_chats(jid: str, limit: int = 20, page: int = 0, account: Optional[str] = None) -> List[Chat]:
     """Get all chats involving the contact.
-    
+
     Args:
         jid: The contact's JID to search for
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
+        account: Optional bridge name to query (default: first bridge)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -483,10 +525,10 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
             conn.close()
 
 
-def get_last_interaction(jid: str) -> str:
+def get_last_interaction(jid: str, account: Optional[str] = None) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -522,8 +564,8 @@ def get_last_interaction(jid: str) -> str:
             media_type=msg_data[7]
         )
         
-        return format_message(message)
-        
+        return format_message(message, account=account)
+
     except sqlite3.Error as e:
         print(f"Database error: {e}")
         return None
@@ -532,10 +574,10 @@ def get_last_interaction(jid: str) -> str:
             conn.close()
 
 
-def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
+def get_chat(chat_jid: str, include_last_message: bool = True, account: Optional[str] = None) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         query = """
@@ -580,10 +622,10 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
             conn.close()
 
 
-def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
+def get_direct_chat_by_contact(sender_phone_number: str, account: Optional[str] = None) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_db_path(account))
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -622,13 +664,13 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if 'conn' in locals():
             conn.close()
 
-def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+def send_message(recipient: str, message: str, account: Optional[str] = None) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+
+        url = f"{_api_url(account)}/send"
         payload = {
             "recipient": recipient,
             "message": message,
@@ -650,19 +692,19 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_file(recipient: str, media_path: str, account: Optional[str] = None) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
+
         if not media_path:
             return False, "Media path must be provided"
-        
+
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+
+        url = f"{_api_url(account)}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
@@ -684,15 +726,15 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_audio_message(recipient: str, media_path: str, account: Optional[str] = None) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
+
         if not media_path:
             return False, "Media path must be provided"
-        
+
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
 
@@ -701,8 +743,8 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
                 media_path = audio.convert_to_opus_ogg_temp(media_path)
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+
+        url = f"{_api_url(account)}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
@@ -724,18 +766,19 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def download_media(message_id: str, chat_jid: str) -> Optional[str]:
+def download_media(message_id: str, chat_jid: str, account: Optional[str] = None) -> Optional[str]:
     """Download media from a message and return the local file path.
-    
+
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-    
+        account: Optional bridge name (default: first bridge)
+
     Returns:
         The local file path if download was successful, None otherwise
     """
     try:
-        url = f"{WHATSAPP_API_BASE_URL}/download"
+        url = f"{_api_url(account)}/download"
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
